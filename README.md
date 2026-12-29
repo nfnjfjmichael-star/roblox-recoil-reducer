@@ -1,2 +1,1 @@
-# roblox-recoil-reducer
-Reduces recoil
+Entirely coded with deepseek
