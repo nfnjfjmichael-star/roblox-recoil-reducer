@@ -25,7 +25,7 @@ local state = {
     vPercent = env.RecoilHubPercent or 90,
     hPercent = env.RecoilHubHPercent or 90,
     enabled = true,
-    visible = true,
+    visible = false,
     draggingSlider = nil, -- "v" or "h"
     draggingPanel = false,
 }
@@ -86,6 +86,7 @@ gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.DisplayOrder = 999
+gui.Enabled = state.visible
 gui.Parent = parent
 
 local panel = Instance.new("Frame")
@@ -440,13 +441,17 @@ addCleanup(function() keyConn:Disconnect() end)
 do
     local lastPitch = nil
     local lastYaw = nil
-    local LIMIT = 1.45 -- radians, stay away from the ±π/2 gimbal flip
-    local JUMP = 0.6   -- radians, trigger start / respawn / camera cut
+    local pitchAim = 0.0 -- EMA of the player's deliberate pitch rate
+    local yawAim = 0.0   -- EMA of the player's deliberate yaw rate
+    local LIMIT = 1.45   -- radians, stay away from the ±π/2 gimbal flip
+    local JUMP = 0.6     -- radians, trigger start / respawn / camera cut
+    local AIM_SLOW = 0.10 -- fresh impulse is mostly recoil: keep baseline low
+    local AIM_FAST = 0.45 -- repeated same-direction motion is deliberate aim
 
     local function onRender()
         local cam = Workspace.CurrentCamera
         if not cam then
-            lastPitch, lastYaw = nil, nil
+            lastPitch, lastYaw, pitchAim, yawAim = nil, nil, 0.0, 0.0
             return
         end
 
@@ -455,7 +460,7 @@ do
             and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
 
         if not firing then
-            lastPitch, lastYaw = nil, nil
+            lastPitch, lastYaw, pitchAim, yawAim = nil, nil, 0.0, 0.0
             return
         end
 
@@ -464,29 +469,39 @@ do
         local yawDelta = lastYaw and math.atan2(math.sin(ry - lastYaw), math.cos(ry - lastYaw)) or 0
 
         if math.abs(rx) > LIMIT then
-            lastPitch, lastYaw = nil, nil
+            lastPitch, lastYaw, pitchAim, yawAim = nil, nil, 0.0, 0.0
             return
         end
         if lastPitch == nil or lastYaw == nil
             or math.abs(rx - lastPitch) > JUMP or math.abs(yawDelta) > JUMP then
             -- trigger start, respawn, or a camera cut: re-anchor without touching it
-            lastPitch, lastYaw = rx, ry
+            lastPitch, lastYaw, pitchAim, yawAim = rx, ry, 0.0, 0.0
             return
         end
 
         local newRx, newRy = rx, ry
-
         local pitchDelta = rx - lastPitch
-        if state.vPercent > 0 and pitchDelta > 0 then
-            -- upward pitch change = recoil climb (or look-up): scale it
-            local keep = pitchDelta * (1 - state.vPercent / 100)
-            newRx = rx - (pitchDelta - keep)
+
+        if state.vPercent > 0 then
+            local alpha = (pitchDelta > 0 and pitchAim > 0) and AIM_FAST or AIM_SLOW
+            pitchAim = pitchAim * (1 - alpha) + math.max(0, pitchDelta) * alpha
+            local kick = pitchDelta - pitchAim
+            if pitchDelta > 0 and kick > 0 then
+                -- sustained look-up rides the baseline through; only the spike gets cut
+                newRx = lastPitch + pitchAim + kick * (1 - state.vPercent / 100)
+            elseif pitchDelta <= 0 then
+                -- downward recovery / look-down passes through
+                pitchAim = 0.0
+            end
         end
 
-        if state.hPercent > 0 and math.abs(yawDelta) > 1e-5 then
-            -- horizontal yaw change = side kick (or turn): scale it symmetrically
-            local keep = yawDelta * (1 - state.hPercent / 100)
-            newRy = lastYaw + keep
+        if state.hPercent > 0 then
+            local alpha = (yawDelta * yawAim > 0) and AIM_FAST or AIM_SLOW
+            yawAim = yawAim * (1 - alpha) + yawDelta * alpha
+            local kick = yawDelta - yawAim
+            if kick * yawDelta > 0 then
+                newRy = lastYaw + yawAim + kick * (1 - state.hPercent / 100)
+            end
         end
 
         if newRx ~= rx or newRy ~= ry then
